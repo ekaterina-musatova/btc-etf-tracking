@@ -1,0 +1,1450 @@
+#!/usr/bin/env python
+# coding: utf-8
+
+# I began by simulating BTC prices over a 30-day period at five-minute intervals. The timeline is indexed in UTC for consistency, while New York time is used to determine the ETF trading sessions.
+# For the baseline simulation, I used Geometric Brownian Motion (GBM), assuming an initial BTC price of $100k, zero expected price drift and annualised volatility of 60%.
+
+# In[1]:
+
+
+import pandas as pd
+
+# simulation period - ETF trades in the US hours; this specific tz handles time-savings
+start = pd.Timestamp(
+    "2026-11-02 00:00",
+    tz="America/New_York"
+)
+end = start + pd.DateOffset(days=30)
+
+# creating a continuous 5-minute timeline, going fwd all in UTC
+timestamps = pd.date_range(
+    start=start.tz_convert("UTC"),
+    end=end.tz_convert("UTC"),
+    freq="5min",
+    inclusive="left"
+)
+
+# creating a dataframe indexed by the timestamps
+df = pd.DataFrame(index=timestamps)
+df.index.name = "timestamp_utc"
+
+# adding NYC timestamps
+df["timestamp_et"] = df.index.tz_convert(
+    "America/New_York"
+)
+
+#print(df.head())
+#print(f"Total observations: {len(df)}")
+
+
+# In[2]:
+
+
+import numpy as np
+
+# GBM model parameters: starting px $100k, 0 mean, 60% deviation
+S0 = 100_000
+mu = 0.0
+sigma = 0.60 
+
+# handling BTC 24/7 trading
+intervals_per_year = 365 * 24 * 12
+dt = 1 / intervals_per_year
+
+# reproducible random generator - lucky number Slevin...jk I mean 7
+rng = np.random.default_rng(7)
+
+# one fewer return than timestamps - the first timestamp contains initial price
+n = len(df)
+Z = rng.standard_normal(n - 1) 
+
+# generating 5-minute log returns
+log_returns = (
+    (mu - 0.5 * sigma**2) * dt
+    + sigma * np.sqrt(dt) * Z
+)
+
+# converting cumulative log returns back into BTC prices
+# ultimately, this step can be skipped if you're comfortable operating in log returns going fwd
+df["btc_price"] = S0 * np.exp(
+    np.r_[0.0, np.cumsum(log_returns)]
+)
+
+
+# In[3]:
+
+
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(14, 5))
+
+plt.plot(
+    df["timestamp_et"],
+    df["btc_price"],
+    linewidth=1,
+    color="#E2231A"
+)
+
+plt.title("simuated BTC price, 30-day period")
+plt.xlabel("date")
+plt.ylabel("price, USD")
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# In[4]:
+
+
+# recalculating log returns from simulated BTC prices
+df["btc_log_return"] = np.log(
+    df["btc_price"] / df["btc_price"].shift(1)
+)
+
+# targeting 60% annualised volatility, but the realised volatility won't equal exactly 60% 
+# because it's an observation of only one randomly generated 30-day path
+# that is expected, not a model failure
+realised_vol = (
+    df["btc_log_return"].dropna().std(ddof=1)
+    * np.sqrt(intervals_per_year)
+)
+
+# summary, use at least 5dp because it may be hard to see difference between target and realised volatility
+print(f"Target volatility: {sigma:.6%}")
+print(f"Realised volatility: {realised_vol:.6%}")
+
+
+# In[5]:
+
+
+# same assumptions as original GBM
+S0 = 100_000
+mu = 0.0
+sigma = 0.60
+dt = 1 / (365 * 24 * 12)
+
+n_returns = len(df) - 1
+
+# introducing fixed random shocks for consistent comparisons
+Z = np.random.default_rng(7).standard_normal(n_returns)
+
+# Reconstruct the GBM baseline using these shocks
+r_gbm = (
+    (mu - 0.5 * sigma**2) * dt
+    + sigma * np.sqrt(dt) * Z
+)
+
+df["btc_price_gbm"] = S0 * np.exp(
+    np.r_[0, np.cumsum(r_gbm)]
+)
+
+# GARCH(1,1) parameters
+alpha = 0.08
+beta = 0.90
+
+# target long-run variance per 5-minute interval
+long_run_var = sigma**2 * dt
+omega = (1 - alpha - beta) * long_run_var
+
+# simulate conditional variance
+v = np.empty(n_returns)
+v[0] = long_run_var
+
+for t in range(1, n_returns):
+    previous_shock = np.sqrt(v[t-1]) * Z[t-1]
+
+    v[t] = (
+        omega
+        + alpha * previous_shock**2
+        + beta * v[t-1]
+    )
+
+# generate returns using time-varying variance
+r_garch = (
+    mu * dt
+    - 0.5 * v
+    + np.sqrt(v) * Z
+)
+
+df["btc_price_garch"] = S0 * np.exp(
+    np.r_[0, np.cumsum(r_garch)]
+)
+
+# annualised conditional volatility
+df["btc_vol_garch"] = np.r_[
+    np.nan,
+    np.sqrt(v / dt)
+]
+
+
+# In[ ]:
+
+
+
+
+
+# In[6]:
+
+
+plt.figure(figsize=(13, 4))
+
+plt.plot(
+    df.index,
+    df["btc_vol_garch"] * 100,
+    color="#E2231A",
+    linewidth=0.8,
+    label="GARCH conditional volatility"
+)
+
+plt.axhline(
+    sigma * 100,
+    linestyle="--",
+    color="grey",
+    label="long-run volatility target"
+)
+
+plt.title("time-varying BTC volatility")
+plt.ylabel("annualised volatility, %")
+plt.xlabel("date")
+plt.legend()
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# In[7]:
+
+
+# jump assumptions
+jump_rate = 33        # expected jumps per year
+jump_mean = 0.0       # mean log-jump size
+jump_std = 0.07       # jump-size standard deviation
+
+# separate random generator for *fortunate* jump events
+jump_rng = np.random.default_rng(777)
+
+# probability of a jump in each 5-minute interval
+jump_probability = jump_rate * dt
+
+jump_events = (
+    jump_rng.random(n_returns) < jump_probability
+)
+
+# jump sizes (zero when no event occurs)
+jump_sizes = (
+    jump_events
+    * jump_rng.normal(jump_mean, jump_std, n_returns)
+)
+
+# compensating for expected jump-related price drift, 0.5 term comes from the moment-generating function 
+# of the normal distribution 
+jump_compensator = (
+    jump_rate
+    * (np.exp(jump_mean + 0.5 * jump_std**2) - 1)
+    * dt
+)
+
+# adding jumps to GARCH returns
+r_garch_jumps = (
+    r_garch
+    + jump_sizes
+    - jump_compensator
+)
+
+df["btc_price_garch_jumps"] = S0 * np.exp(
+    np.r_[0, np.cumsum(r_garch_jumps)]
+)
+
+# jump info
+df["jump_event"] = np.r_[False, jump_events]
+df["jump_size"] = np.r_[0.0, jump_sizes]
+
+print(f"number of jumps: {jump_events.sum()}")
+print(f"avg modelled jumps per year: {jump_rate}")
+
+
+# Having established the GBM baseline, I introduced a GARCH(1,1) process to simulate volatility clustering, allowing periods of elevated volatility to persist rather than assuming constant volatility throughout.
+# 
+# I then incorporated a stochastic jump component to represent occasional discontinuous BTC price movements. All three models share the same underlying Gaussian innovations to facilitate comparison, while jump events are generated separately.
+# 
+# The resulting price paths are evaluated using realised volatility, maximum five-minute returns and autocorrelation of squared returns.
+
+# In[8]:
+
+
+# creating graphs to visualise price paths
+plt.figure(figsize=(14, 6))
+
+plt.plot(
+    df.index,
+    df["btc_price_gbm"],
+    label="GBM",
+    color="#E2231A",
+    linewidth=0.8
+)
+
+plt.plot(
+    df.index,
+    df["btc_price_garch"],
+    label="GARCH",
+    color="#007A78",
+    linewidth=0.8
+)
+
+plt.plot(
+    df.index,
+    df["btc_price_garch_jumps"],
+    label="GARCH + jumps",
+    color="#30343B", 
+    linewidth=0.8
+)
+
+plt.title("synthetic BTC price models")
+plt.xlabel("date")
+plt.ylabel("price, $")
+plt.legend()
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# In[9]:
+
+
+import pandas as pd
+
+# now consolidating summary stats for each model for comparison
+models = {
+    "GBM": "btc_price_gbm",
+    "GARCH": "btc_price_garch",
+    "GARCH + jumps": "btc_price_garch_jumps"
+}
+
+results = []
+
+for name, column in models.items():
+    returns = np.log(df[column]).diff().dropna()
+
+    results.append({
+        "Model": name,
+        "Realised vol, %": (
+            returns.std() * np.sqrt(1 / dt) * 100
+        ),
+        "Max absolute 5-min return, %": (
+            returns.abs().max() * 100
+        ),
+        "Squared return autocorr (lag 1)": (
+            returns.pow(2).autocorr(lag=1)
+        )
+    })
+
+comparison = pd.DataFrame(results)
+print(comparison.round(4))
+
+
+# I construct a synthetic BTC ETF by assuming that each share represents 0.0005 BTC. This produces three BTC-implied fair-value series, corresponding to the GBM, GARCH and GARCH-with-jumps models. 
+# 
+# Then, I define two trading schedules. SCenario A: Monday–Friday, with premarket trading from 4 AM–9:30 AM, regular trading from 9:30 AM–4 PM, and after-hours trading from 4 PM–8 PM ET. Scenario B: 23/5 trading, starting Sunday at 9 PM and ending Friday at 8 PM ET, with daily breaks from 8–9 PM Monday through Thursday.
+# 
+# BTC prices continue evolving throughout the simulation, while ETF trading availability is determined by the respective schedules. The calendars are simplified and do not incorporate market holidays.
+
+# In[10]:
+
+
+# remains constant
+btc_per_share = 0.0005
+
+# building three synthetic ETF series for each of the models
+btc_models = {
+    "gbm": "btc_price_gbm",
+    "garch": "btc_price_garch",
+    "garch_jumps": "btc_price_garch_jumps"
+}
+
+for model, btc_col in btc_models.items():
+    df[f"etf_fv_{model}"] = (
+        df[btc_col] * btc_per_share
+    )
+
+print(df[[
+    "etf_fv_gbm",
+    "etf_fv_garch",
+    "etf_fv_garch_jumps"
+]].head())
+
+
+# In[11]:
+
+
+# using existing UTC master timeline
+et = df.index.tz_convert("America/New_York")
+
+# extracting weekday and time
+weekday = et.dayofweek  # Monday = 0, Sunday = 6
+minutes = et.hour * 60 + et.minute
+
+# Scenario A: existing Nasdaq hours - Mon-Fri, 04:00-20:00
+df["etf_open_A"] = (
+    (weekday < 5)
+    & (minutes >= 4 * 60)
+    & (minutes < 20 * 60)
+)
+
+# Scenario B: 23/5, Mon-Fri, midnight-20:00
+# splitting into two sessions
+day_session = (
+    (weekday < 5)
+    & (minutes < 20 * 60)
+)
+
+# Sunday-Thursday, 21:00-midnight
+night_session = (
+    ((weekday == 6) | (weekday <= 3))
+    & (minutes >= 21 * 60)
+)
+
+df["etf_open_B"] = day_session | night_session
+
+
+# In[12]:
+
+
+# this is a check not to get confused
+#print(df[[
+#    "timestamp_et",
+#    "etf_open_A",
+#    "etf_open_B"
+#]].head(20))
+
+#print("Scenario A open intervals:",
+#      df["etf_open_A"].sum())
+
+#print("Scenario B open intervals:",
+#      df["etf_open_B"].sum())
+
+
+# In[13]:
+
+
+# generating common ETF pricing innovations
+
+sigma_error = 0.0005  # 5 bps
+
+rng_etf = np.random.default_rng(666) #use a different seed! liu liu liu
+
+Z_etf = rng_etf.standard_normal(len(df))
+
+df["etf_pricing_error"] = sigma_error * Z_etf
+
+
+# I introduce session-dependent adjustment speeds to simulate how quickly ETF mid-prices incorporate changes in BTC-implied fair value.
+# 
+# Price adjustment is assumed to be fastest during regular trading hours and slowest overnight. I chose these parameters myself.
+# 
+# When the ETF is closed, its mid-price remains unchanged while BTC-implied fair value continues evolving. Once trading resumes, the mid-price begins adjusting towards the updated fair value.
+# 
+# I subsequently calculate pricing deviations in basis points to evaluate tracking accuracy across both trading scenarios.
+
+# In[14]:
+
+
+# session-dependent price adjustment speeds
+
+# New York timestamps
+et = df.index.tz_convert("America/New_York")
+minutes = et.hour * 60 + et.minute
+
+# setting adjustment speed - these are assumptions, not empirical observations
+lambda_regular = 0.95
+lambda_extended = 0.75
+lambda_overnight = 0.40
+
+# identify trading sessions
+regular_session = (
+    (minutes >= 9 * 60 + 30)
+    & (minutes < 16 * 60)
+)
+
+extended_session = (
+    ((minutes >= 4 * 60) & (minutes < 9 * 60 + 30))
+    | ((minutes >= 16 * 60) & (minutes < 20 * 60))
+)
+
+overnight_session = (
+    (minutes >= 21 * 60)
+    | (minutes < 4 * 60)
+)
+
+# assigning adjustment speeds for each regime
+for regime in ["A", "B"]:
+
+    df[f"lambda_{regime}"] = np.select(
+        [
+            regular_session,
+            extended_session,
+            overnight_session
+        ],
+        [
+            lambda_regular,
+            lambda_extended,
+            lambda_overnight
+        ],
+        default=0.0
+    )
+
+    # no adjustment, i.e. settig factor to 0, when ETF trading is closed
+    df.loc[
+        ~df[f"etf_open_{regime}"],
+        f"lambda_{regime}"
+    ] = 0.0
+
+
+# In[15]:
+
+
+#this checks that every open interval has a 
+#positive adjustment speed and every closed 
+#interval has zero adjustment speed 
+for regime in ["A", "B"]:
+
+    assert (
+        df.loc[
+            ~df[f"etf_open_{regime}"],
+            f"lambda_{regime}"
+        ] == 0
+    ).all()
+
+    assert (
+        df.loc[
+            df[f"etf_open_{regime}"],
+            f"lambda_{regime}"
+        ] > 0
+    ).all()
+
+print("adjustment ok")
+
+
+# In[16]:
+
+
+# common pricing shocks across both trading regimes
+# using the existing 5-bps pricing-errors
+
+pricing_shocks = df["etf_pricing_error"].to_numpy()
+
+models = ["gbm", "garch", "garch_jumps"]
+
+for model in models:
+
+    fair_value = df[f"etf_fv_{model}"].to_numpy()
+
+    for regime in ["A", "B"]:
+
+        is_open = df[f"etf_open_{regime}"].to_numpy()
+        adjustment_speed = df[f"lambda_{regime}"].to_numpy()
+        
+        # store the ETF mid-price at every timestamp
+        log_mid = np.full(len(df), np.nan)
+
+        # a single number representing the latest mid-price (log)
+        last_log_mid = np.log(fair_value[0])
+
+        for t in range(len(df)):
+
+            if is_open[t]:
+
+                log_fv = np.log(fair_value[t])
+
+                # adjust towards current BTC-implied fair value
+                last_log_mid = (
+                    last_log_mid
+                    + adjustment_speed[t]
+                    * (log_fv - last_log_mid)
+                    + pricing_shocks[t]
+                )
+
+                log_mid[t] = last_log_mid
+
+        # observable mid-price only during open sessions
+        df[f"etf_mid_{regime}_{model}"] = np.exp(log_mid)
+
+
+# In[17]:
+
+
+# another check
+
+for model in models:
+    for regime in ["A", "B"]:
+
+        mid = df[f"etf_mid_{regime}_{model}"]
+        is_open = df[f"etf_open_{regime}"]
+
+        # no observable ETF mid-price when trading is closed
+        assert mid[~is_open].isna().all()
+
+        # all open intervals have a valid, positive mid-price
+        assert mid[is_open].notna().all()
+        assert (mid[is_open] > 0).all()
+
+print("mid px ok")
+
+
+# In[18]:
+
+
+# now calculate ETF pricing deviations for three models under two regimes
+
+models = ["gbm", "garch", "garch_jumps"]
+
+for model in models:
+
+    fair_value = df[f"etf_fv_{model}"]
+
+    for regime in ["A", "B"]:
+
+        mid_price = df[f"etf_mid_{regime}_{model}"]
+
+        df[f"etf_deviation_{regime}_{model}"] = (
+            (mid_price / fair_value - 1) * 10_000
+        )
+
+
+# In[19]:
+
+
+# summarising pricing deviations
+
+results = []
+
+for model in models:
+    for regime in ["A", "B"]:
+
+        deviations = df[
+            f"etf_deviation_{regime}_{model}"
+        ].dropna()
+
+        #using absolute values so that signs don't mess up calc
+        results.append({
+            "BTC model": model,
+            "regime": regime,
+            
+            # typical magnitude of ETF pricing errors
+            "mean absolute deviation, bps": (
+                deviations.abs().mean()
+            ),
+            # size of relatively extreme pricing errors
+            "95th percentile absolute deviation, bps": (
+                deviations.abs().quantile(0.95)
+            ),
+            # largest pricing error
+            "max absolute deviation, bps": (
+                deviations.abs().max()
+            )
+        })
+
+deviation_summary = pd.DataFrame(results)
+
+print(deviation_summary.round(3))
+
+
+# In[20]:
+
+
+# validating deviations
+
+for model in models:
+    for regime in ["A", "B"]:
+
+        deviations = df[f"etf_deviation_{regime}_{model}"]
+        is_open = df[f"etf_open_{regime}"]
+
+        assert deviations[~is_open].isna().all()
+        assert np.isfinite(deviations[is_open]).all()
+
+print("pricing devs ok")
+
+
+# In[21]:
+
+
+# identifying overlapping hrs
+
+df["common_hours"] = (
+    df["etf_open_A"] & df["etf_open_B"]
+)
+
+print("overlapping hrs:", df["common_hours"].sum())
+
+# comparing ETF tracking during overlapping hrs
+
+common_results = []
+
+for model in models:
+
+    for regime in ["A", "B"]:
+
+        deviations = df.loc[
+            df["common_hours"],
+            f"etf_deviation_{regime}_{model}"
+        ]
+
+        common_results.append({
+            "BTC model": model,
+            "regime": regime,
+            "mean absolute deviation, bps": (
+                deviations.abs().mean()
+            ),
+            "95th percentile absolute deviation, bps": (
+                deviations.abs().quantile(0.95)
+            )
+        })
+
+common_summary = pd.DataFrame(common_results)
+
+print(common_summary.round(3))
+
+
+# In[22]:
+
+
+# identifying the first interval after each market closure
+for regime in ["A", "B"]:
+
+    is_open = df[f"etf_open_{regime}"]
+
+    reopening = (
+        is_open & ~is_open.shift(1, fill_value=False)
+    )
+
+    # First observed opening has no previous trading history
+    first_open = is_open[is_open].index[0]
+    reopening.loc[first_open] = False
+
+    df[f"reopening_{regime}"] = reopening
+
+
+# I compare the pricing gap that builds up while the ETF is closed with the deviation that remains after trading resumes.
+# 
+# This helps understand how quickly the ETF price catches up with BTC when the market reopens.
+# 
+# I also compare both scenarios during the hours when they are trading at the same time, to make sure the comparison is fair.
+
+# In[23]:
+
+
+# Measuring accumulated gaps before reopening
+
+for model in models:
+    for regime in ["A", "B"]:
+
+        fair_value = df[f"etf_fv_{model}"]
+        mid = df[f"etf_mid_{regime}_{model}"]
+
+        # last available mid-price
+        previous_mid = mid.ffill().shift(1)
+
+        # difference from current fv before adjustment
+        pre_gap = (
+            (previous_mid / fair_value - 1) * 10_000
+        )
+
+        df[f"pre_reopen_gap_{regime}_{model}"] = (
+            pre_gap.where(df[f"reopening_{regime}"])
+        )
+
+# Compare accumulated gaps with post-reopening deviations
+
+gap_results = []
+
+for model in models:
+    for regime in ["A", "B"]:
+
+        mask = df[f"reopening_{regime}"]
+
+        gap_results.append({
+            "Model": model,
+            "Scenario": regime,
+            "Pre-adjustment gap (bps)": df.loc[
+                mask, f"pre_reopen_gap_{regime}_{model}"
+            ].abs().mean(),
+            "Post-adjustment deviation (bps)": df.loc[
+                mask, f"etf_deviation_{regime}_{model}"
+            ].abs().mean()
+        })
+
+gap_summary = pd.DataFrame(gap_results)
+print(gap_summary.round(2).to_string(index=False))
+
+
+# In[24]:
+
+
+# calculate ETF pricing deviations at reopening
+
+reopening_results = []
+
+for model in models:
+
+    for regime in ["A", "B"]:
+
+        deviations = df.loc[
+            df[f"reopening_{regime}"],
+            f"etf_deviation_{regime}_{model}"
+        ]
+
+        reopening_results.append({
+            "BTC model": model,
+            "regime": regime,
+            "reopenings": len(deviations),
+            "mean absolute reopening deviation, bps": (
+                deviations.abs().mean()
+            ),
+            "max absolute reopening deviation, bps": (
+                deviations.abs().max()
+            )
+        })
+
+reopening_summary = pd.DataFrame(reopening_results)
+
+print(reopening_summary.round(3))
+
+
+# I introduce hypothetical bid–ask spreads, assuming wider spreads during periods of lower expected liquidity.
+# 
+# Bid and ask quotes are constructed around the simulated ETF mid-price. This enables a distinction between quoted spread costs and execution prices relative to BTC-implied fair value.
+# 
+# I then compare tracking deviations and quoted execution costs during overlapping trading hours and the additional hours available exclusively under Scenario B.
+# 
+# The model assumes execution at quoted prices for small trades and excludes commissions, market impact, order-book depth and slippage.
+
+# In[25]:
+
+
+# session-dependent bid-ask spreads in basis points
+spread_regular = 4.0
+spread_extended = 12.0
+spread_overnight = 30.0
+
+# assigning spreads according to trading session
+session_spread = pd.Series(
+    np.select(
+        [
+            regular_session,
+            extended_session,
+            overnight_session
+        ],
+        [
+            spread_regular,
+            spread_extended,
+            spread_overnight
+        ],
+        default=np.nan
+    ),
+    index=df.index
+)
+
+# applying the trading restrictions of each regime
+for regime in ["A", "B"]:
+
+    df[f"etf_spread_{regime}_bps"] = (
+        session_spread.where(df[f"etf_open_{regime}"])
+    )
+
+
+# In[26]:
+
+
+# construct simulated bid and ask quotes
+
+models = ["gbm", "garch", "garch_jumps"]
+
+for model in models:
+
+    for regime in ["A", "B"]:
+
+        mid = df[f"etf_mid_{regime}_{model}"]
+
+        spread = df[f"etf_spread_{regime}_bps"]
+
+        # Half of the full spread on each side of mid
+        half_spread = spread / 20_000
+
+        df[f"etf_bid_{regime}_{model}"] = (
+            mid * (1 - half_spread)
+        )
+
+        df[f"etf_ask_{regime}_{model}"] = (
+            mid * (1 + half_spread)
+        )
+
+# validating bid-ask quotes
+for model in models:
+    for regime in ["A", "B"]:
+
+        is_open = df[f"etf_open_{regime}"]
+
+        bid = df[f"etf_bid_{regime}_{model}"]
+        mid = df[f"etf_mid_{regime}_{model}"]
+        ask = df[f"etf_ask_{regime}_{model}"]
+
+        assert (bid[is_open] < mid[is_open]).all()
+        assert (mid[is_open] < ask[is_open]).all()
+
+        assert bid[~is_open].isna().all()
+        assert ask[~is_open].isna().all()
+
+print("bid-ask quotes ok")
+
+
+# In[27]:
+
+
+# execution costs and pricing relative to fv
+for model in models:
+
+    fair_value = df[f"etf_fv_{model}"]
+
+    for regime in ["A", "B"]:
+
+        mid = df[f"etf_mid_{regime}_{model}"]
+        bid = df[f"etf_bid_{regime}_{model}"]
+        ask = df[f"etf_ask_{regime}_{model}"]
+
+        # cost of crossing half the spread
+        df[f"buy_spread_cost_{regime}_{model}"] = (
+            (ask / mid - 1) * 10_000
+        )
+
+        # buy execution price relative to theoretical fv
+        df[f"buy_premium_{regime}_{model}"] = (
+            (ask / fair_value - 1) * 10_000
+        )
+
+        # sell execution price relative to theoretical fv
+        df[f"sell_shortfall_{regime}_{model}"] = (
+            (1 - bid / fair_value) * 10_000
+        )
+
+
+# In[28]:
+
+
+# comparing ETF tracking accuracy and quoted execution costs
+
+models = ["gbm", "garch", "garch_jumps"]
+
+# Ddfining trading-hour samples
+common_hours = df["etf_open_A"] & df["etf_open_B"]
+B_only_hours = df["etf_open_B"] & ~df["etf_open_A"]
+
+results = []
+
+for model in models:
+
+    samples = [
+        ("A", "Overlapping hours", common_hours),
+        ("B", "Overlapping hours", common_hours),
+        ("B", "B-only hours", B_only_hours)
+    ]
+
+    for regime, session, mask in samples:
+
+        # ETF mid-price deviation from BTC-implied fv
+        deviations = df.loc[
+            mask, f"etf_deviation_{regime}_{model}"
+        ]
+
+        # quoted cost of crossing half the bid-ask spread
+        spread_cost = df.loc[
+            mask, f"buy_spread_cost_{regime}_{model}"
+        ]
+
+        # buy execution price relative to theoretical fv
+        buy_premium = df.loc[
+            mask, f"buy_premium_{regime}_{model}"
+        ]
+
+        results.append({
+            "BTC model": model,
+            "scenario": regime,
+            "trading session": session,
+            "observations": int(mask.sum()),
+
+            # Typical magnitude of pricing deviations
+            "mean absolute deviation, bps":
+                deviations.abs().mean(),
+
+            # Relatively extreme pricing deviations
+            "95th percentile absolute deviation, bps":
+                deviations.abs().quantile(0.95),
+
+            # Quoted transaction cost relative to mid-price
+            "mean half-spread, bps":
+                spread_cost.mean(),
+
+            # Signed buy execution premium relative to fair value
+            "mean buy premium vs FV, bps":
+                buy_premium.mean()
+        })
+
+# Consolidated results
+execution_summary = pd.DataFrame(results)
+
+print(execution_summary.round(2).to_string(index=False))
+
+
+# To test the sensitivity of the results to reopening assumptions, I introduce an alternative specification in which scenario A incorporates 99% of the accumulated log-price gap during its first five-minute reopening interval, before accounting for pricing noise.
+# 
+# I compare this specification with the baseline scenario A and scenario B at identical reopening timestamps.
+# 
+# This allows me to assess whether the potential price-tracking advantage of extended trading persists when traditional trading hours are accompanied by faster reopening price discovery.
+
+# In[29]:
+
+
+# Sensitivity test: faster price adjustment at reopening
+
+lambda_reopening = 0.99
+
+models = ["gbm", "garch", "garch_jumps"]
+
+# using the same pricing shocks as the baseline
+pricing_shocks = df["etf_pricing_error"].to_numpy()
+
+# modifying scenario A's adjustment speed at reopening
+lambda_fast = df["lambda_A"].copy()
+
+lambda_fast.loc[df["reopening_A"]] = lambda_reopening
+
+is_open = df["etf_open_A"].to_numpy()
+adjustment_speed = lambda_fast.to_numpy()
+
+for model in models:
+
+    fair_value = df[f"etf_fv_{model}"].to_numpy()
+
+    log_mid = np.full(len(df), np.nan)
+
+    last_log_mid = np.log(fair_value[0])
+
+    for t in range(len(df)):
+
+        if is_open[t]:
+
+            log_fv = np.log(fair_value[t])
+
+            last_log_mid = (
+                last_log_mid
+                + adjustment_speed[t]
+                * (log_fv - last_log_mid)
+                + pricing_shocks[t]
+            )
+
+            log_mid[t] = last_log_mid
+
+    df[f"etf_mid_fast_reopen_A_{model}"] = np.exp(log_mid)
+
+
+# In[30]:
+
+
+# Comparing price tracking when Scenario A reopens
+
+reopening = df["reopening_A"]
+
+reopening_results = []
+
+for model in models:
+
+    fair_value = df[f"etf_fv_{model}"]
+
+    def mean_abs_deviation(mid):
+        deviation = (
+            (mid / fair_value - 1) * 10_000
+        )
+        return deviation[reopening].abs().mean()
+
+    reopening_results.append({
+        "BTC model": model,
+
+        "A: baseline": mean_abs_deviation(
+            df[f"etf_mid_A_{model}"]
+        ),
+
+        "A: fast reopening": mean_abs_deviation(
+            df[f"etf_mid_fast_reopen_A_{model}"]
+        ),
+
+        "B: already trading": mean_abs_deviation(
+            df[f"etf_mid_B_{model}"]
+        )
+    })
+
+reopening_summary = pd.DataFrame(reopening_results)
+
+print(reopening_summary.round(2).to_string(index=False))
+
+
+# THis is one of the most important tables: three scenarios compared at the same timestamps (when scenario A reopens).
+
+# In[31]:
+
+
+# Visualising reopening price deviations
+
+plot_data = reopening_summary.set_index("BTC model")
+
+plot_data.plot(
+    kind="bar",
+    figsize=(11, 5),
+    width=0.7,
+     color=["#30343B", "#E2231A", "#007A78"]
+)
+
+plt.title("ETF price tracking at scenario A reopening")
+plt.xlabel("BTC simulation model")
+plt.ylabel("mean absolute deviation from FV, bps")
+plt.xticks(rotation=0)
+plt.grid(axis="y", alpha=0.3)
+plt.legend
+plt.tight_layout()
+plt.show()
+
+
+# The experiment relies entirely on synthetic price processes and hypothetical market microstructure parameters. Its conclusions therefore describe the behaviour of the specified models rather than observed ETF market performance.
+# In particular, liquidity is represented through assumed spreads and adjustment speeds rather than empirical volumes or order-book data. The analysis covers 1000 simulated 30-day paths per BTC model, all generated under fixed, hypothetical assumptions. 
+# Running more simulations helps me check whether the results hold across different BTC price movements. However, since I use assumed parameters rather than real market data, the results may differ from actual trading conditions. The objective is to illustrate how the potential benefits of extended ETF trading hours may depend on price-adjustment speed, reopening efficiency and quoted execution costs, rather than to establish that one trading schedule is universally superior.
+# 
+# The earlier phases of the project demonstrate the model on one 30-day simulated BTC path. Here I repeat the experiment 1000 times to assess whether differences between ETF trading scenarios persist across independently simulated paths. For each run, GBM, GARCH and GARCH with jumps share the same underlying Gaussian shocks; the ETF scenarios also share identical pricing innovations. This paired simulation helps isolate trading-schedule and price-adjustment assumptions.
+# The experiment reports tracking deviations during overlapping hours, pricing gaps at scenario A reopening, and sensitivity to alternative overnight adjustment speeds and quoted spreads. The outcomes are conditional on assumed market microstructure, not empirical estimates of real-world ETF performance.
+
+# In[32]:
+
+
+# Monte Carlo simulation
+# Each run uses new shocks, same shocks used for both scenarios
+
+# simulating ETF log mid-prices 
+def simulate_mid(log_fv, shocks, is_open, speed):
+    
+    mid = np.full_like(log_fv, np.nan)
+    previous = log_fv[:, 0].copy()
+
+    for t in range(log_fv.shape[1]):
+        if is_open[t]:
+            previous += (
+                speed[t] * (log_fv[:, t] - previous)
+                + shocks[:, t]
+            )
+            mid[:, t] = previous
+            
+    return mid
+
+# the function to run all 1000 paths, specifying a new seed..wish I could be 18 again
+def run_btc_etf_monte_carlo(df, n_simulations=1000, seed=1995):
+
+    n = len(df)
+
+    # reusing existing trading schedules
+    open_a = df["etf_open_A"].to_numpy()
+    open_b = df["etf_open_B"].to_numpy()
+
+    common = open_a & open_b
+    only_b = open_b & ~open_a
+    reopen = df["reopening_A"].to_numpy()
+    reopen_idx = np.flatnonzero(reopen)
+
+    # finding the last A trading interval before each reopening
+    last_open = np.maximum.accumulate(
+        np.where(open_a, np.arange(n), -1)
+    )
+    before_reopen = last_open[reopen_idx - 1]
+
+    # reusing adjustment speeds
+    a_speed = df["lambda_A"].to_numpy()
+    b_speed = df["lambda_B"].to_numpy()
+
+    a_fast_speed = a_speed.copy()
+    a_fast_speed[reopen] = 0.99
+
+    overnight_speeds = (0.20, 0.40, 0.70)
+
+    # independent random generators
+    btc_rng = np.random.default_rng(seed)
+    etf_rng = np.random.default_rng(seed + 1)
+    jump_rng = np.random.default_rng(seed + 2)
+
+    # generating all 1k simulations at once
+    z = btc_rng.standard_normal((n_simulations, n - 1))
+    shocks = sigma_error * etf_rng.standard_normal(
+        (n_simulations, n)
+    )
+
+    # GBM, GARCH and GARCH + jumps returns
+    var = np.empty_like(z)
+    var[:, 0] = sigma**2 * dt
+
+    for t in range(1, n - 1):
+        var[:, t] = (
+            omega
+            + (alpha * z[:, t - 1]**2 + beta) * var[:, t - 1]
+        )
+
+    gbm = (
+        (mu - 0.5 * sigma**2) * dt
+        + sigma * np.sqrt(dt) * z
+    )
+
+    garch = mu * dt - 0.5 * var + np.sqrt(var) * z
+
+    jumps = jump_rng.random(z.shape) < jump_rate * dt
+    jump_sizes = jumps * jump_rng.normal(
+        jump_mean, jump_std, z.shape
+    )
+
+    paths = {
+        "gbm": gbm,
+        "garch": garch,
+        "garch_jumps": garch + jump_sizes - jump_compensator
+    }
+
+    results = []
+
+    for model, returns in paths.items():
+
+        # calculating BTC-implied ETF fv
+        log_fv = np.empty((n_simulations, n))
+        log_fv[:, 0] = np.log(S0 * btc_per_share)
+        log_fv[:, 1:] = (
+            log_fv[:, [0]]
+            + np.cumsum(returns, axis=1)
+        )
+
+        # A: baseline
+        a_mid = simulate_mid(log_fv, shocks, open_a, a_speed)
+        a_dev = 10_000 * np.expm1(a_mid - log_fv)
+
+        a_common = np.abs(a_dev[:, common]).mean(axis=1)
+        a_reopen = np.abs(a_dev[:, reopen]).mean(axis=1)
+
+        pre_gap = 10_000 * np.expm1(
+            a_mid[:, before_reopen] - log_fv[:, reopen_idx]
+        )
+        a_pre = np.abs(pre_gap).mean(axis=1)
+
+        del a_mid, a_dev
+
+        # A: faster reopening
+        fast_mid = simulate_mid(
+            log_fv, shocks, open_a, a_fast_speed
+        )
+
+        fast_dev = 10_000 * np.expm1(
+            fast_mid[:, reopen] - log_fv[:, reopen]
+        )
+        a_fast = np.abs(fast_dev).mean(axis=1)
+
+        del fast_mid, fast_dev
+
+        # B: alternative overnight adjustment speeds
+        b_stats = {}
+
+        for speed in overnight_speeds:
+
+            speed_series = b_speed.copy()
+            speed_series[only_b] = speed
+
+            b_mid = simulate_mid(
+                log_fv, shocks, open_b, speed_series
+            )
+            b_dev = 10_000 * np.expm1(b_mid - log_fv)
+
+            b_stats[speed] = {
+                "common": np.abs(b_dev[:, common]).mean(axis=1),
+                "reopen": np.abs(b_dev[:, reopen]).mean(axis=1),
+                "only_abs": np.abs(b_dev[:, only_b]).mean(axis=1),
+                "only_signed": b_dev[:, only_b].mean(axis=1)
+            }
+
+            del b_mid, b_dev
+
+        # baseline overnight adjustment: lambda = 0.40
+        baseline = b_stats[0.40]
+
+        # storing one row per simulation
+        result = pd.DataFrame({
+            "simulation": np.arange(1, n_simulations + 1),
+            "btc_model": model,
+            "jump_count": (
+                jumps.sum(axis=1)
+                if model == "garch_jumps" else 0
+            ),
+            "A_common_abs_bps": a_common,
+            "B_common_abs_bps": baseline["common"],
+            "B_only_abs_bps": baseline["only_abs"],
+            "A_reopen_pre_abs_bps": a_pre,
+            "A_reopen_baseline_abs_bps": a_reopen,
+            "A_reopen_fast_abs_bps": a_fast,
+            "B_at_A_reopen_abs_bps": baseline["reopen"],
+            "B_common_advantage_bps":
+                a_common - baseline["common"],
+            "B_reopen_advantage_vs_A_baseline_bps":
+                a_reopen - baseline["reopen"],
+            "B_reopen_advantage_vs_A_fast_bps":
+                a_fast - baseline["reopen"]
+        })
+
+        # storing sensitivity results
+        for speed, stats in b_stats.items():
+            suffix = int(speed * 100)
+
+            result[f"B_only_abs_lambda{suffix}_bps"] = (
+                stats["only_abs"]
+            )
+            result[f"B_at_A_reopen_abs_lambda{suffix}_bps"] = (
+                stats["reopen"]
+            )
+            result[f"B_only_signed_lambda{suffix}_bps"] = (
+                stats["only_signed"]
+            )
+
+        results.append(result)
+
+    return pd.concat(results, ignore_index=True)
+
+#summary stats 
+def describe_monte_carlo(mc):
+    comparisons = {
+        'B_common_advantage_bps': 'B advantage, common hours',
+        'B_reopen_advantage_vs_A_baseline_bps': 'B advantage vs A baseline, reopening',
+        'B_reopen_advantage_vs_A_fast_bps': 'B advantage vs A fast, reopening',
+    }
+    rows = []
+    for model, group in mc.groupby('btc_model', sort=False):
+        for column, label in comparisons.items():
+            values = group[column]
+            rows.append({
+                'BTC model': model, 'comparison': label,
+                'mean': values.mean(), 'median': values.median(), #in bps
+                '5th pct': values.quantile(.05), #in bps
+                '95th pct': values.quantile(.95), #in bps
+                # how frequently B performs better across all simulations
+                'P(B better)': (values > 0).mean(),
+            })
+    return pd.DataFrame(rows)
+
+
+def describe_overnight_sensitivity(mc):
+    rows = []
+    for model, group in mc.groupby('btc_model', sort=False):
+        for speed in (0.20, 0.40, 0.70):
+            suffix = int(speed * 100)
+            rows.append({
+                'BTC model': model, 'overnight lambda': speed,
+                'B-only mean abs deviation': group[f'B_only_abs_lambda{suffix}_bps'].mean(), #in bps
+                'B at A reopening': group[f'B_at_A_reopen_abs_lambda{suffix}_bps'].mean(),
+            })
+    return pd.DataFrame(rows)
+
+
+def describe_spread_sensitivity(mc):
+
+    rows = []
+
+    for model, group in mc.groupby("btc_model"):
+
+        for speed in (0.20, 0.40, 0.70):
+
+            signed_deviation = group[
+                f"B_only_signed_lambda{int(speed * 100)}_bps"
+            ].mean()
+
+            for full_spread in (15, 30, 50):
+
+                half_spread = full_spread / 2
+
+                buy_premium = (
+                    signed_deviation
+                    + half_spread * (1 + signed_deviation / 10_000)
+                )
+
+                rows.append({
+                    "BTC model": model,
+                    "overnight lambda": speed,
+                    #all in bps
+                    "assumed full spread": full_spread,
+                    "half-spread cost": half_spread,
+                    "mean signed buy premium vs FV": buy_premium
+                })
+
+    return pd.DataFrame(rows)
+
+
+# In[33]:
+
+
+#summaries and sanity checks
+
+mc_results = run_btc_etf_monte_carlo(df, n_simulations=1000)
+mc_summary = describe_monte_carlo(mc_results)
+mc_overnight = describe_overnight_sensitivity(mc_results)
+mc_spreads = describe_spread_sensitivity(mc_results)
+
+# displaying results
+display(mc_summary.round(3))
+display(mc_overnight.round(2))
+display(mc_spreads.round(2))
+
+# check
+assert len(mc_results) == 3000
+assert mc_results.notna().all().all()
+
+
+# In[34]:
+
+
+# mean reopening deviations across all simulations
+
+columns = {
+    "A_reopen_baseline_abs_bps": "A: baseline",
+    "A_reopen_fast_abs_bps": "A: fast reopening",
+    "B_at_A_reopen_abs_bps": "B: already trading"
+}
+
+mc_results.groupby("btc_model")[list(columns)].mean().rename(
+    columns=columns
+).reindex(
+    ["gbm", "garch", "garch_jumps"]
+).plot.bar(
+    figsize=(10, 5),
+    color=["#30343B", "#E2231A", "#007A78"],
+    rot=0
+)
+
+plt.title("ETF price tracking at reopening - Monte Carlo")
+plt.xlabel("") #too crowded otherwise
+plt.ylabel("mean absolute deviation")
+plt.tight_layout()
+plt.show()
+
+
+mc_overnight.pivot(
+    index="overnight lambda",
+    columns="BTC model",
+    values="B-only mean abs deviation"
+).plot(figsize=(9, 5), marker="o", color=["#30343B", "#E2231A", "#007A78"])
+
+plt.title("scenario B — overnight tracking sensitivity")
+plt.xlabel("overnight adjustment speed (lambda)")
+plt.ylabel("mean absolute deviation")
+plt.legend(title=None) #too crowded otherwise
+plt.tight_layout()
+plt.show()
+
+
+# In[ ]:
+
+
+
+
