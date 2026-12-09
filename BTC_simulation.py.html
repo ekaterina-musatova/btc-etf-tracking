@@ -4,9 +4,6 @@
 # I began by simulating BTC prices over a 30-day period at five-minute intervals. The timeline is indexed in UTC for consistency, while New York time is used to determine the ETF trading sessions.
 # For the baseline simulation, I used Geometric Brownian Motion (GBM), assuming an initial BTC price of $100k, zero expected price drift and annualised volatility of 60%.
 
-# In[1]:
-
-
 import pandas as pd
 
 # simulation period - ETF trades in the US hours; this specific tz handles time-savings
@@ -37,7 +34,7 @@ df["timestamp_et"] = df.index.tz_convert(
 #print(f"Total observations: {len(df)}")
 
 
-# In[2]:
+
 
 
 import numpy as np
@@ -71,7 +68,7 @@ df["btc_price"] = S0 * np.exp(
 )
 
 
-# In[3]:
+
 
 
 import matplotlib.pyplot as plt
@@ -93,7 +90,7 @@ plt.tight_layout()
 plt.show()
 
 
-# In[4]:
+
 
 
 # recalculating log returns from simulated BTC prices
@@ -114,7 +111,7 @@ print(f"Target volatility: {sigma:.6%}")
 print(f"Realised volatility: {realised_vol:.6%}")
 
 
-# In[5]:
+
 
 
 # same assumptions as original GBM
@@ -177,13 +174,8 @@ df["btc_vol_garch"] = np.r_[
 ]
 
 
-# In[ ]:
 
 
-
-
-
-# In[6]:
 
 
 plt.figure(figsize=(13, 4))
@@ -212,7 +204,7 @@ plt.tight_layout()
 plt.show()
 
 
-# In[7]:
+
 
 
 # jump assumptions
@@ -263,13 +255,10 @@ print(f"number of jumps: {jump_events.sum()}")
 print(f"avg modelled jumps per year: {jump_rate}")
 
 
+        
 # Having established the GBM baseline, I introduced a GARCH(1,1) process to simulate volatility clustering, allowing periods of elevated volatility to persist rather than assuming constant volatility throughout.
-# 
 # I then incorporated a stochastic jump component to represent occasional discontinuous BTC price movements. All three models share the same underlying Gaussian innovations to facilitate comparison, while jump events are generated separately.
-# 
 # The resulting price paths are evaluated using realised volatility, maximum five-minute returns and autocorrelation of squared returns.
-
-# In[8]:
 
 
 # creating graphs to visualise price paths
@@ -308,7 +297,7 @@ plt.tight_layout()
 plt.show()
 
 
-# In[9]:
+
 
 
 import pandas as pd
@@ -343,12 +332,8 @@ print(comparison.round(4))
 
 
 # I construct a synthetic BTC ETF by assuming that each share represents 0.0005 BTC. This produces three BTC-implied fair-value series, corresponding to the GBM, GARCH and GARCH-with-jumps models. 
-# 
 # Then, I define two trading schedules. SCenario A: Monday–Friday, with premarket trading from 4 AM–9:30 AM, regular trading from 9:30 AM–4 PM, and after-hours trading from 4 PM–8 PM ET. Scenario B: 23/5 trading, starting Sunday at 9 PM and ending Friday at 8 PM ET, with daily breaks from 8–9 PM Monday through Thursday.
-# 
 # BTC prices continue evolving throughout the simulation, while ETF trading availability is determined by the respective schedules. The calendars are simplified and do not incorporate market holidays.
-
-# In[10]:
 
 
 # remains constant
@@ -373,7 +358,7 @@ print(df[[
 ]].head())
 
 
-# In[11]:
+
 
 
 # using existing UTC master timeline
@@ -406,7 +391,6 @@ night_session = (
 df["etf_open_B"] = day_session | night_session
 
 
-# In[12]:
 
 
 # this is a check not to get confused
@@ -423,7 +407,6 @@ df["etf_open_B"] = day_session | night_session
 #      df["etf_open_B"].sum())
 
 
-# In[13]:
 
 
 # generating common ETF pricing innovations
@@ -438,14 +421,11 @@ df["etf_pricing_error"] = sigma_error * Z_etf
 
 
 # I introduce session-dependent adjustment speeds to simulate how quickly ETF mid-prices incorporate changes in BTC-implied fair value.
-# 
 # Price adjustment is assumed to be fastest during regular trading hours and slowest overnight. I chose these parameters myself.
-# 
 # When the ETF is closed, its mid-price remains unchanged while BTC-implied fair value continues evolving. Once trading resumes, the mid-price begins adjusting towards the updated fair value.
-# 
 # I subsequently calculate pricing deviations in basis points to evaluate tracking accuracy across both trading scenarios.
 
-# In[14]:
+
 
 
 # session-dependent price adjustment speeds
@@ -499,7 +479,6 @@ for regime in ["A", "B"]:
     ] = 0.0
 
 
-# In[15]:
 
 
 #this checks that every open interval has a 
@@ -524,7 +503,7 @@ for regime in ["A", "B"]:
 print("adjustment ok")
 
 
-# In[16]:
+
 
 
 # common pricing shocks across both trading regimes
@@ -569,7 +548,7 @@ for model in models:
         df[f"etf_mid_{regime}_{model}"] = np.exp(log_mid)
 
 
-# In[17]:
+
 
 
 # another check
@@ -590,7 +569,6 @@ for model in models:
 print("mid px ok")
 
 
-# In[18]:
 
 
 # now calculate ETF pricing deviations for three models under two regimes
@@ -610,7 +588,7 @@ for model in models:
         )
 
 
-# In[19]:
+
 
 
 # summarising pricing deviations
@@ -665,7 +643,6 @@ for model in models:
 print("pricing devs ok")
 
 
-# In[21]:
 
 
 # identifying overlapping hrs
@@ -705,7 +682,6 @@ common_summary = pd.DataFrame(common_results)
 print(common_summary.round(3))
 
 
-# In[22]:
 
 
 # identifying the first interval after each market closure
@@ -725,12 +701,10 @@ for regime in ["A", "B"]:
 
 
 # I compare the pricing gap that builds up while the ETF is closed with the deviation that remains after trading resumes.
-# 
 # This helps understand how quickly the ETF price catches up with BTC when the market reopens.
-# 
 # I also compare both scenarios during the hours when they are trading at the same time, to make sure the comparison is fair.
 
-# In[23]:
+
 
 
 # Measuring accumulated gaps before reopening
@@ -777,7 +751,7 @@ gap_summary = pd.DataFrame(gap_results)
 print(gap_summary.round(2).to_string(index=False))
 
 
-# In[24]:
+
 
 
 # calculate ETF pricing deviations at reopening
@@ -811,14 +785,11 @@ print(reopening_summary.round(3))
 
 
 # I introduce hypothetical bid–ask spreads, assuming wider spreads during periods of lower expected liquidity.
-# 
 # Bid and ask quotes are constructed around the simulated ETF mid-price. This enables a distinction between quoted spread costs and execution prices relative to BTC-implied fair value.
-# 
 # I then compare tracking deviations and quoted execution costs during overlapping trading hours and the additional hours available exclusively under Scenario B.
-# 
 # The model assumes execution at quoted prices for small trades and excludes commissions, market impact, order-book depth and slippage.
 
-# In[25]:
+
 
 
 # session-dependent bid-ask spreads in basis points
@@ -852,7 +823,6 @@ for regime in ["A", "B"]:
     )
 
 
-# In[26]:
 
 
 # construct simulated bid and ask quotes
@@ -897,7 +867,7 @@ for model in models:
 print("bid-ask quotes ok")
 
 
-# In[27]:
+
 
 
 # execution costs and pricing relative to fv
@@ -927,7 +897,7 @@ for model in models:
         )
 
 
-# In[28]:
+
 
 
 # comparing ETF tracking accuracy and quoted execution costs
@@ -995,12 +965,9 @@ print(execution_summary.round(2).to_string(index=False))
 
 
 # To test the sensitivity of the results to reopening assumptions, I introduce an alternative specification in which scenario A incorporates 99% of the accumulated log-price gap during its first five-minute reopening interval, before accounting for pricing noise.
-# 
 # I compare this specification with the baseline scenario A and scenario B at identical reopening timestamps.
-# 
 # This allows me to assess whether the potential price-tracking advantage of extended trading persists when traditional trading hours are accompanied by faster reopening price discovery.
 
-# In[29]:
 
 
 # Sensitivity test: faster price adjustment at reopening
@@ -1046,7 +1013,7 @@ for model in models:
     df[f"etf_mid_fast_reopen_A_{model}"] = np.exp(log_mid)
 
 
-# In[30]:
+
 
 
 # Comparing price tracking when Scenario A reopens
@@ -1088,9 +1055,6 @@ print(reopening_summary.round(2).to_string(index=False))
 
 # THis is one of the most important tables: three scenarios compared at the same timestamps (when scenario A reopens).
 
-# In[31]:
-
-
 # Visualising reopening price deviations
 
 plot_data = reopening_summary.set_index("BTC model")
@@ -1115,11 +1079,10 @@ plt.show()
 # The experiment relies entirely on synthetic price processes and hypothetical market microstructure parameters. Its conclusions therefore describe the behaviour of the specified models rather than observed ETF market performance.
 # In particular, liquidity is represented through assumed spreads and adjustment speeds rather than empirical volumes or order-book data. The analysis covers 1000 simulated 30-day paths per BTC model, all generated under fixed, hypothetical assumptions. 
 # Running more simulations helps me check whether the results hold across different BTC price movements. However, since I use assumed parameters rather than real market data, the results may differ from actual trading conditions. The objective is to illustrate how the potential benefits of extended ETF trading hours may depend on price-adjustment speed, reopening efficiency and quoted execution costs, rather than to establish that one trading schedule is universally superior.
-# 
 # The earlier phases of the project demonstrate the model on one 30-day simulated BTC path. Here I repeat the experiment 1000 times to assess whether differences between ETF trading scenarios persist across independently simulated paths. For each run, GBM, GARCH and GARCH with jumps share the same underlying Gaussian shocks; the ETF scenarios also share identical pricing innovations. This paired simulation helps isolate trading-schedule and price-adjustment assumptions.
 # The experiment reports tracking deviations during overlapping hours, pricing gaps at scenario A reopening, and sensitivity to alternative overnight adjustment speeds and quoted spreads. The outcomes are conditional on assumed market microstructure, not empirical estimates of real-world ETF performance.
 
-# In[32]:
+
 
 
 # Monte Carlo simulation
@@ -1381,8 +1344,6 @@ def describe_spread_sensitivity(mc):
     return pd.DataFrame(rows)
 
 
-# In[33]:
-
 
 #summaries and sanity checks
 
@@ -1401,7 +1362,7 @@ assert len(mc_results) == 3000
 assert mc_results.notna().all().all()
 
 
-# In[34]:
+
 
 
 # mean reopening deviations across all simulations
@@ -1443,7 +1404,6 @@ plt.tight_layout()
 plt.show()
 
 
-# In[ ]:
 
 
 
